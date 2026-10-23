@@ -117,6 +117,48 @@ def oxirgi4(karta: str | None) -> str:
     return raqamlar[-4:] if len(raqamlar) >= 4 else ""
 
 
+def notion_id(page: dict) -> str:
+    """
+    Notion'ning avtomatik ID raqamini oladi (unique_id turidagi ustun).
+    Prefiks qo'yilgan bo'lsa u ham qo'shiladi: "INV-42". Ustun topilmasa — "".
+    Ustun nomiga bog'lanmaymiz, shuning uchun Notion'da nomi o'zgarsa ham ishlaydi.
+    """
+    for prop in (page.get("properties") or {}).values():
+        if prop.get("type") != "unique_id":
+            continue
+        qiymat = prop.get("unique_id") or {}
+        raqam = qiymat.get("number")
+        if raqam is None:
+            return ""
+        prefiks = qiymat.get("prefix")
+        return f"{prefiks}-{raqam}" if prefiks else str(raqam)
+    return ""
+
+
+def invoice_matn(ism: str, username: str | None, summa, sana: str | None, idr: str) -> str:
+    """Talabaga beriladigan invoice — xodimga uzatish uchun mo'ljallangan."""
+    nik = f" (@{username})" if username else ""
+    satrlar = [
+        "#invoice",
+        "",
+        f"👤 {ism}{nik}",
+        f"💰 Summa: {money(summa)} so'm",
+        f"📅 Sana: {sana_matn(sana)}",
+    ]
+    if idr:
+        satrlar.append(f"🧾 ID: {idr}")
+    satrlar += [
+        "",
+        "✅ To'lovingiz qabul qilindi!",
+        "",
+        "Summa to'g'ri o'qildimi? Agar noto'g'ri bo'lsa, quyidagi tugma orqali "
+        "to'g'rilab qo'yishingiz mumkin — biz tekshirib tasdiqlaymiz.",
+        "",
+        "📤 Ushbu #invoice ni adminga yuboring.",
+    ]
+    return "\n".join(satrlar)
+
+
 def notion_sana(iso: str | None) -> dict | None:
     """
     Notion uchun date property. Chekdagi vaqt Toshkent vaqti hisoblanadi.
@@ -304,6 +346,44 @@ def summani_yangilash(page_id: str, yangi_summa: float, kim: str) -> None:
     )
 
 
+async def yangilangan_invoice(context, page_id: str) -> None:
+    """
+    Summa o'zgargach talabaga yangi invoice yuboradi — eskisi qo'lida qolib,
+    xodimda ikki xil raqam paydo bo'lmasligi uchun.
+    """
+    try:
+        page = await asyncio.to_thread(nget, page_id)
+    except Exception:
+        log.exception("Yangi invoice uchun qator o'qilmadi")
+        return
+
+    p = page["properties"]
+    tg_id = txt(p.get("Telegram ID", {})).strip()
+    if not tg_id.lstrip("-").isdigit():
+        return
+
+    student = await asyncio.to_thread(get_student, int(tg_id))
+    ism = (student or {}).get("ism") or title_txt(p.get("Ism", {}))
+
+    matn = invoice_matn(
+        ism,
+        (student or {}).get("username"),
+        p.get("Summa", {}).get("number"),
+        (p.get("Sana", {}).get("date") or {}).get("start"),
+        notion_id(page),
+    )
+
+    try:
+        await context.bot.send_message(
+            int(tg_id),
+            "♻️ Summa to'g'rilandi. Yangilangan invoice:\n\n"
+            + matn
+            + "\n\n⚠️ Oldingi invoice bekor — xodimga shuni yuboring.",
+        )
+    except Exception:
+        log.exception("Yangi invoice yuborilmadi")
+
+
 def nupdate(page_id: str, props: dict) -> dict:
     r = requests.patch(
         f"https://api.notion.com/v1/pages/{page_id}",
@@ -357,6 +437,7 @@ def get_student(tg_id: int) -> dict | None:
     info = {
         "page_id": rows[0]["id"],
         "ism": title_txt(rows[0]["properties"].get("Ism", {})),
+        "username": txt(rows[0]["properties"].get("Username", {})).lstrip("@"),
     }
     student_cache[tg_id] = info
     return info
@@ -372,7 +453,7 @@ def create_student(tg_id: int, ism: str, username: str, profil: str) -> dict:
             "Profil nomi": rt(profil),
         },
     )
-    info = {"page_id": page["id"], "ism": ism}
+    info = {"page_id": page["id"], "ism": ism, "username": username}
     student_cache[tg_id] = info
     return info
 
@@ -867,14 +948,12 @@ async def on_receipt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await kartani_tozalash(context, chat_id, context.user_data)
 
     pid = page["id"].replace("-", "")
+    idr = notion_id(page)
 
     await kutish.edit_text(
-        f"✅ To'lovingiz qabul qilindi!\n\n"
-        f"💰 {money(data.get('summa'))} so'm\n"
-        f"📅 {sana_matn(data.get('sana'))}\n\n"
-        f"Rahmat! 🌟\n\n"
-        f"Summa to'g'ri o'qildimi? Agar noto'g'ri bo'lsa, quyidagi tugma orqali "
-        f"to'g'rilab qo'yishingiz mumkin — biz tekshirib tasdiqlaymiz.",
+        invoice_matn(
+            student["ism"], user.username, data.get("summa"), data.get("sana"), idr
+        ),
         reply_markup=InlineKeyboardMarkup(
             [[InlineKeyboardButton("✏️ Summani o'zgartirish", callback_data=f"t:{pid}")]]
         ),
@@ -1083,13 +1162,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             f"👤 Xodim: {ism}\n"
             f"💰 Yangi summa: {money(sorov['yangi'])} so'm\n\n{query.message.text or ''}",
         )
-        try:
-            await context.bot.send_message(
-                sorov["chat_id"],
-                f"✅ Summa to'g'rilandi: {money(sorov['yangi'])} so'm\n\nRahmat! 🌟",
-            )
-        except Exception:
-            log.exception("Talabaga xabar yuborilmadi")
+        await yangilangan_invoice(context, sorov["page_id"])
 
 
 async def tuzatishni_qabul_qilish(update, context, matn: str) -> bool:
@@ -1145,6 +1218,8 @@ async def tuzatishni_qabul_qilish(update, context, matn: str) -> bool:
             f"👤 Xodim: {ism}\n"
             f"💰 Yangi summa: {money(yangi)} so'm\n\n{holat['matn']}",
         )
+
+        await yangilangan_invoice(context, holat["page_id"])
         return True
 
     page_id = context.user_data.get("tuzatish")
