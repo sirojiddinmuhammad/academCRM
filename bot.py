@@ -6,7 +6,8 @@ Oqim:
   -> talaba chek yuboradi -> AI o'qiydi -> tekshiruvlar -> Notion
   -> talabaga tasdiq, shubhali bo'lsa adminga xabar
 
-Karta xabarlari chek kelganda yoki 2 soatdan keyin o'chiriladi.
+Karta xabarlari chek kelganda yoki 1 soatdan keyin o'chiriladi.
+Chek kelmasa yoki kech kelsa — adminga xabar boradi.
 """
 
 import asyncio
@@ -46,6 +47,7 @@ NOTION_TOKEN = os.environ["NOTION_TOKEN"]
 DB_STUDENTS = os.environ["NOTION_STUDENTS_DB"]
 DB_PAYMENTS = os.environ["NOTION_PAYMENTS_DB"]
 DB_CARDS = os.environ["NOTION_CARDS_DB"]
+DB_SALARY = os.environ.get("NOTION_SALARY_DB", "")  # Oylik to'lovlar (bo'sh bo'lsa — o'chiq)
 
 ADMIN_CHAT_ID = int(os.environ["ADMIN_CHAT_ID"])
 CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-4-5-20251001")
@@ -61,6 +63,24 @@ MENU = ReplyKeyboardMarkup(
     [[KeyboardButton(BTN_TOLOV)], [KeyboardButton(BTN_TOLOVLARIM)]],
     resize_keyboard=True,
 )
+
+# --- admin menyusi ---
+BTN_OYLIK = "💼 Oylik to'lash"
+BTN_HISOBOT = "📊 Bugungi hisobot"
+BTN_TEKSHIRILMAGAN = "🔎 Tekshirilmaganlar"
+BTN_KARTALAR = "💳 Kartalar"
+BTN_TALABA = "👤 O'quvchi menyusi"
+BTN_TUGATDIM = "✅ Tugatdim"
+
+ADMIN_MENU = ReplyKeyboardMarkup(
+    [
+        [KeyboardButton(BTN_OYLIK)],
+        [KeyboardButton(BTN_HISOBOT), KeyboardButton(BTN_TEKSHIRILMAGAN)],
+        [KeyboardButton(BTN_KARTALAR), KeyboardButton(BTN_TALABA)],
+    ],
+    resize_keyboard=True,
+)
+OYLIK_MENU = ReplyKeyboardMarkup([[KeyboardButton(BTN_TUGATDIM)]], resize_keyboard=True)
 
 RAQAMLAR = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
 
@@ -88,6 +108,23 @@ student_cache: dict[int, dict] = {}
 write_lock = asyncio.Lock()
 karta_navbat = {"n": 0}  # bir nechta faol karta bo'lsa — navbat bilan ko'rsatish
 sorovlar: dict[str, dict] = {}  # tuzatish so'rovlari: page_id -> ma'lumot
+oylik_kutish: dict[str, dict] = {}  # tasdiq kutayotgan oylik cheklari: kalit -> ma'lumot
+
+# Bugungi sanoq — faqat xotirada (Railway qayta ishga tushsa noldan boshlanadi)
+kunlik: dict = {"sana": None}
+
+
+def hisob(nom: str) -> None:
+    """Bugungi hisobot uchun sanoqni bittaga oshiradi. Yangi kun — yangi sanoq."""
+    bugun = datetime.now(TZ).date()
+    if kunlik.get("sana") != bugun:
+        kunlik.clear()
+        kunlik["sana"] = bugun
+    kunlik[nom] = kunlik.get(nom, 0) + 1
+
+
+def bugungi(nom: str) -> int:
+    return kunlik.get(nom, 0) if kunlik.get("sana") == datetime.now(TZ).date() else 0
 
 
 # ----------------------------------------------------------------------------
@@ -110,6 +147,61 @@ def sana_matn(iso: str | None) -> str:
         return datetime.fromisoformat(iso.replace("Z", "+00:00")).strftime("%d.%m.%Y")
     except ValueError:
         return iso[:10]
+
+
+def toshkent(dt: datetime) -> datetime:
+    """Vaqtni Toshkent vaqtiga o'tkazadi. Siljishsiz vaqt Toshkent vaqti deb olinadi."""
+    return dt.replace(tzinfo=TZ) if dt.tzinfo is None else dt.astimezone(TZ)
+
+
+def vaqt_matn(dt: datetime | None) -> str:
+    return toshkent(dt).strftime("%d.%m.%Y %H:%M") if dt else "—"
+
+
+def iso_vaqt(iso: str | None) -> datetime | None:
+    """ISO matnni datetime ga aylantiradi ("Z" ham tushuniladi). Xato bo'lsa — None."""
+    if not iso:
+        return None
+    try:
+        return datetime.fromisoformat(iso.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def chek_sana_matn(iso: str | None) -> str:
+    """Chekdagi sana: soat bo'lsa "kk.oo.yyyy ss:dd", bo'lmasa faqat sana."""
+    if not iso:
+        return "—"
+    if "T" not in iso:
+        return sana_matn(iso)
+    dt = iso_vaqt(iso)
+    return vaqt_matn(dt) if dt else iso[:16]
+
+
+def davomiylik(soniya: float) -> str:
+    """Vaqt oralig'ini o'qiladigan qilib yozadi: "4 kun", "2 soat 25 daqiqa"."""
+    daqiqa = int(soniya // 60)
+    kun, daqiqa = divmod(daqiqa, 24 * 60)
+    soat, daqiqa = divmod(daqiqa, 60)
+    if kun:
+        return f"{kun} kun" + (f" {soat} soat" if soat else "")
+    if soat:
+        return f"{soat} soat" + (f" {daqiqa} daqiqa" if daqiqa else "")
+    return f"{daqiqa} daqiqa"
+
+
+def kechikish(chek_iso: str | None, qabul: datetime | None) -> str:
+    """Chekdagi sana bilan qabul qilingan sana orasi 1 kundan oshsa — "⏰ 4 kun kech"."""
+    chek = iso_vaqt(chek_iso) if chek_iso and "T" in chek_iso else None
+    if chek is None and chek_iso:
+        try:  # faqat sana bo'lsa — kun boshidan hisoblaymiz
+            chek = datetime.fromisoformat(chek_iso[:10])
+        except ValueError:
+            chek = None
+    if not chek or not qabul:
+        return ""
+    farq = (toshkent(qabul) - toshkent(chek)).total_seconds()
+    return f"⏰ {davomiylik(farq)} kech" if farq > 24 * 3600 else ""
 
 
 def oxirgi4(karta: str | None) -> str:
@@ -135,15 +227,21 @@ def notion_id(page: dict) -> str:
     return ""
 
 
-def invoice_matn(ism: str, username: str | None, summa, sana: str | None, idr: str) -> str:
-    """Talabaga beriladigan invoice — xodimga uzatish uchun mo'ljallangan."""
+def invoice_matn(
+    ism: str, username: str | None, summa, sana: str | None, qabul: datetime | None, idr: str
+) -> str:
+    """
+    Talabaga beriladigan invoice — xodimga uzatish uchun mo'ljallangan.
+    sana — chekdagi sana (AI o'qigan), qabul — bot chekni olgan payt.
+    """
     nik = f" (@{username})" if username else ""
     satrlar = [
         "#invoice",
         "",
         f"👤 {ism}{nik}",
         f"💰 Summa: {money(summa)} so'm",
-        f"📅 Sana: {sana_matn(sana)}",
+        f"📅 Chekdagi sana: {chek_sana_matn(sana)}",
+        f"📥 Qabul qilingan sana: {vaqt_matn(qabul)}",
     ]
     if idr:
         satrlar.append(f"🧾 ID: {idr}")
@@ -308,6 +406,32 @@ def nq(db_id: str, filter_=None, sorts=None, limit=100) -> list:
     return r.json()["results"]
 
 
+def nq_hammasi(db_id: str, filter_=None, sorts=None, chegara=2000) -> list:
+    """nq ning sahifalab o'qiydigan varianti — 100 tadan ko'p qator kerak bo'lganda."""
+    natija, cursor = [], None
+    while len(natija) < chegara:
+        body: dict = {"page_size": 100}
+        if filter_:
+            body["filter"] = filter_
+        if sorts:
+            body["sorts"] = sorts
+        if cursor:
+            body["start_cursor"] = cursor
+        r = requests.post(
+            f"https://api.notion.com/v1/databases/{db_id}/query",
+            headers=NOTION_HEADERS,
+            json=body,
+            timeout=30,
+        )
+        r.raise_for_status()
+        javob = r.json()
+        natija += javob["results"]
+        if not javob.get("has_more"):
+            break
+        cursor = javob.get("next_cursor")
+    return natija
+
+
 def ncreate(db_id: str, props: dict) -> dict:
     r = requests.post(
         "https://api.notion.com/v1/pages",
@@ -370,6 +494,7 @@ async def yangilangan_invoice(context, page_id: str) -> None:
         (student or {}).get("username"),
         p.get("Summa", {}).get("number"),
         (p.get("Sana", {}).get("date") or {}).get("start"),
+        iso_vaqt(page.get("created_time")),
         notion_id(page),
     )
 
@@ -493,9 +618,11 @@ def karta_topish(cards: dict, qabul_raqam: str | None) -> dict | None:
     return None
 
 
-def find_duplicate(file_hash: str, tranzaksiya_id: str | None) -> dict | None:
+def find_duplicate(
+    file_hash: str, tranzaksiya_id: str | None, db_id: str = DB_PAYMENTS
+) -> dict | None:
     rows = nq(
-        DB_PAYMENTS, {"property": "Fayl izi", "rich_text": {"equals": file_hash}}, limit=1
+        db_id, {"property": "Fayl izi", "rich_text": {"equals": file_hash}}, limit=1
     )
     if rows:
         return rows[0]
@@ -503,7 +630,7 @@ def find_duplicate(file_hash: str, tranzaksiya_id: str | None) -> dict | None:
     tid = (tranzaksiya_id or "").strip()
     if tid:
         rows = nq(
-            DB_PAYMENTS,
+            db_id,
             {"property": "Tranzaksiya ID", "rich_text": {"equals": tid}},
             limit=1,
         )
@@ -607,6 +734,46 @@ async def karta_taymeri(context, chat_id: int, user_data: dict):
         return
     await kartani_tozalash(context, chat_id, user_data, taskni_bekor=False)
 
+    # chek kelmadi — adminga xabar
+    berilgan = user_data.get("karta_berilgan") or {}
+    try:
+        await context.bot.send_message(
+            ADMIN_CHAT_ID,
+            "🕐 Chek kelmadi\n\n"
+            f"👤 {berilgan.get('kim', chat_id)}\n"
+            f"💳 Karta berildi: {vaqt_matn(berilgan.get('vaqt'))}"
+            f" ({berilgan.get('karta', '—')})\n"
+            f"⏳ {davomiylik(KARTA_MUDDATI)} ichida chek yuborilmadi",
+        )
+    except Exception:
+        log.exception("'Chek kelmadi' xabari yuborilmadi")
+    hisob("chek_kelmadi")
+
+
+async def adminga_rad(
+    context, message, sarlavha: str, satrlar: list[str], tur: str = "boshqa"
+) -> None:
+    """
+    Qabul qilinmagan chek haqida adminga xabar va chek faylining o'zi.
+    Xatosi talabaga ta'sir qilmasligi kerak — shuning uchun hammasi try ichida.
+    tur — bugungi hisobot uchun: kech / oqilmadi / chek_emas / takroriy / notion.
+    """
+    hisob("rad")
+    hisob(f"rad_{tur}")
+    user = message.from_user
+    nik = f" (@{user.username})" if user.username else ""
+    student = student_cache.get(user.id) or {}
+    ism = student.get("ism") or " ".join(filter(None, [user.first_name, user.last_name]))
+    matn = "\n".join([sarlavha, "", f"👤 {ism}{nik}", *satrlar])
+    try:
+        await context.bot.send_message(ADMIN_CHAT_ID, matn[:4000])
+        if message.photo:
+            await context.bot.send_photo(ADMIN_CHAT_ID, message.photo[-1].file_id)
+        elif message.document:
+            await context.bot.send_document(ADMIN_CHAT_ID, message.document.file_id)
+    except Exception:
+        log.exception("Adminga rad xabari yuborilmadi")
+
 
 # ----------------------------------------------------------------------------
 # Handlerlar
@@ -614,6 +781,9 @@ async def karta_taymeri(context, chat_id: int, user_data: dict):
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
+    if admin_rejimida(update, context):
+        await admin_menyusi(update, context)
+        return
     student = await asyncio.to_thread(get_student, user.id)
 
     if student:
@@ -635,6 +805,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     matn = (update.message.text or "").strip()
+
+    if admin_rejimida(update, context) and await admin_matni(update, context, matn):
+        return
 
     if matn == BTN_TOLOV:
         await show_card(update, context)
@@ -754,6 +927,13 @@ async def show_card(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     context.user_data["karta_msg_ids"] = [m1.message_id, m2.message_id, m3.message_id]
     context.user_data["chek_kutilmoqda"] = True
+    # vaqt tugagach ham saqlanadi — kech chek kelsa adminga aytish uchun
+    nik = f" (@{user.username})" if user.username else ""
+    context.user_data["karta_berilgan"] = {
+        "vaqt": datetime.now(TZ),
+        "karta": f"{faol['bank'] or 'karta'} ...{oxirgi4(faol['raqam'])}",
+        "kim": f"{student['ism']}{nik}",
+    }
     context.user_data["karta_task"] = asyncio.create_task(
         karta_taymeri(context, chat_id, context.user_data)
     )
@@ -805,10 +985,41 @@ async def show_payments(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     )
 
 
+async def chek_faylini_olish(context, message) -> tuple[bytes, str, str] | None:
+    """Telegram'dan chek faylini yuklab oladi. Yaroqsiz bo'lsa — javob yozib, None."""
+    if message.photo:
+        tg_file = await context.bot.get_file(message.photo[-1].file_id)
+        file_bytes = bytes(await tg_file.download_as_bytearray())
+        return file_bytes, "image/jpeg", f"chek_{message.message_id}.jpg"
+
+    doc = message.document
+    mt = (doc.mime_type or "").lower()
+    if mt not in ("application/pdf", "image/jpeg", "image/png", "image/webp"):
+        await message.reply_text("📄 Faqat PDF yoki rasm yuboring.")
+        return None
+    if doc.file_size and doc.file_size > 18 * 1024 * 1024:
+        await message.reply_text("📸 Fayl juda katta. Kichikroq rasm yuboring.")
+        return None
+    tg_file = await context.bot.get_file(doc.file_id)
+    file_bytes = bytes(await tg_file.download_as_bytearray())
+    return file_bytes, mt, doc.file_name or f"chek_{message.message_id}"
+
+
 async def on_receipt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     message = update.message
     chat_id = update.effective_chat.id
+
+    # --- admin: oylik cheki yoki ogohlantirish ---
+    if admin_rejimida(update, context):
+        if context.user_data.get("rejim") == "oylik":
+            await oylik_cheki(update, context)
+        else:
+            await message.reply_text(
+                "💼 Oylik cheki bo'lsa, avval \"💼 Oylik to'lash\" tugmasini bosing.",
+                reply_markup=ADMIN_MENU,
+            )
+        return
 
     student = await asyncio.to_thread(get_student, user.id)
     if not student:
@@ -818,32 +1029,35 @@ async def on_receipt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
         return
 
+    qabul = toshkent(message.date)  # bot chekni olgan payt
+
     if not context.user_data.get("chek_kutilmoqda"):
         await message.reply_text(
             "⏳ Vaqt tugadi — karta raqami eskirgan bo'lishi mumkin.\n\n"
             "💳 \"To'lov qilish\" tugmasini bosib, yangi kartani oling. 👇",
             reply_markup=MENU,
         )
+        berilgan = context.user_data.get("karta_berilgan")
+        if berilgan:
+            kech = davomiylik((qabul - berilgan["vaqt"]).total_seconds() - KARTA_MUDDATI)
+            satrlar = [
+                f"💳 Karta berilgan: {vaqt_matn(berilgan['vaqt'])} ({berilgan['karta']})",
+                f"📥 Chek yuborildi: {vaqt_matn(qabul)} ({kech} kech)",
+            ]
+        else:
+            satrlar = [
+                "💳 Karta berilgan vaqti noma'lum "
+                "(karta so'ralmagan yoki bot qayta ishga tushgan)",
+                f"📥 Chek yuborildi: {vaqt_matn(qabul)}",
+            ]
+        await adminga_rad(context, message, "⛔ Kech chek — qabul qilinmadi", satrlar, "kech")
         return
 
     # --- fayl ---
-    if message.photo:
-        tg_file = await context.bot.get_file(message.photo[-1].file_id)
-        file_bytes = bytes(await tg_file.download_as_bytearray())
-        media_type, filename = "image/jpeg", f"chek_{message.message_id}.jpg"
-    else:
-        doc = message.document
-        mt = (doc.mime_type or "").lower()
-        if mt not in ("application/pdf", "image/jpeg", "image/png", "image/webp"):
-            await message.reply_text("📄 Faqat PDF yoki rasm yuboring.")
-            return
-        if doc.file_size and doc.file_size > 18 * 1024 * 1024:
-            await message.reply_text("📸 Fayl juda katta. Kichikroq rasm yuboring.")
-            return
-        tg_file = await context.bot.get_file(doc.file_id)
-        file_bytes = bytes(await tg_file.download_as_bytearray())
-        media_type = mt
-        filename = doc.file_name or f"chek_{message.message_id}"
+    fayl = await chek_faylini_olish(context, message)
+    if not fayl:
+        return
+    file_bytes, media_type, filename = fayl
 
     kutish = await message.reply_text("⏳ Chekingiz tekshirilmoqda...")
 
@@ -854,6 +1068,11 @@ async def on_receipt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await kutish.edit_text(
             "⚠️ Chekni o'qib bo'lmadi.\n\nIltimos, qaytadan yuboring."
         )
+        await adminga_rad(
+            context, message, "⚠️ Chek o'qilmadi — qabul qilinmadi",
+            [f"📥 Chek yuborildi: {vaqt_matn(qabul)}", "Sabab: AI chekni o'qiy olmadi"],
+            "oqilmadi",
+        )
         return
 
     log.info("Transkript (%s): %s", student["ism"], data.get("_transkript", "")[:400])
@@ -863,6 +1082,11 @@ async def on_receipt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             "❌ Bu to'lov chekiga o'xshamadi\n\n"
             "📄 Iltimos, to'lov chekini yuboring — bank ilovasidan PDF qilib "
             "yuklang yoki screenshot oling."
+        )
+        await adminga_rad(
+            context, message, "❌ Chek emas — qabul qilinmadi",
+            [f"📥 Yuborildi: {vaqt_matn(qabul)}", "Sabab: AI bu faylni to'lov cheki deb topmadi"],
+            "chek_emas",
         )
         return
 
@@ -880,6 +1104,16 @@ async def on_receipt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         if duplicate:
             await kutish.edit_text(
                 "♻️ Bu chek avval yuborilgan\n\nYangi to'lov uchun yangi chek yuboring."
+            )
+            eski_id = notion_id(duplicate) if isinstance(duplicate, dict) else ""
+            await adminga_rad(
+                context, message, "♻️ Takroriy chek — qabul qilinmadi",
+                [
+                    f"📥 Yuborildi: {vaqt_matn(qabul)}",
+                    "Sabab: bu chek avval yuborilgan"
+                    + (f" (ID: {eski_id})" if eski_id else ""),
+                ],
+                "takroriy",
             )
             return
 
@@ -930,6 +1164,15 @@ async def on_receipt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             await kutish.edit_text(
                 "⚠️ Xatolik yuz berdi.\n\nIltimos, birozdan keyin qaytadan yuboring."
             )
+            await adminga_rad(
+                context, message, "⚠️ Notion'ga yozilmadi — qabul qilinmadi",
+                [
+                    f"📥 Yuborildi: {vaqt_matn(qabul)}",
+                    f"💰 Summa: {money(data.get('summa'))} so'm",
+                    "Sabab: Notion xatosi (Railway logida batafsil)",
+                ],
+                "notion",
+            )
             return
 
         # takroriy bo'lsa — eski yozuvga ham eslatma
@@ -946,13 +1189,14 @@ async def on_receipt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     # --- karta xabarlarini o'chirish ---
     await kartani_tozalash(context, chat_id, context.user_data)
+    context.user_data.pop("karta_berilgan", None)  # chek keldi — eslab qolish shart emas
 
     pid = page["id"].replace("-", "")
     idr = notion_id(page)
 
     await kutish.edit_text(
         invoice_matn(
-            student["ism"], user.username, data.get("summa"), data.get("sana"), idr
+            student["ism"], user.username, data.get("summa"), data.get("sana"), qabul, idr
         ),
         reply_markup=InlineKeyboardMarkup(
             [[InlineKeyboardButton("✏️ Summani o'zgartirish", callback_data=f"t:{pid}")]]
@@ -967,12 +1211,16 @@ async def on_receipt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         else (data.get("qabul_kartasi") or "—")
     )
     shubhali = bool(muammolar)
+    if shubhali:
+        hisob("shubhali")
     sarlavha = "⚠️ Yangi to'lov — tekshirish kerak" if shubhali else "✅ Yangi to'lov"
+    kech = kechikish(data.get("sana"), qabul)
     matn = (
         f"{sarlavha}\n\n"
         f"👤 O'quvchi: {student['ism']}{nik}\n"
         f"💰 Summa: {money(data.get('summa'))} so'm\n"
-        f"📅 Sana: {sana_matn(data.get('sana'))}\n"
+        f"📅 Chekdagi sana: {chek_sana_matn(data.get('sana'))}\n"
+        f"📥 Qabul qilingan sana: {vaqt_matn(qabul)}{'  ' + kech if kech else ''}\n"
         f"🏦 Bank: {data.get('bank') or '—'}\n"
         f"💳 Karta: {karta_matn}"
     )
@@ -1043,6 +1291,11 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     user = query.from_user
     amal, _, qolgan = query.data.partition(":")
+
+    # --- admin: oylik chekini tasdiqlash / summani o'zgartirish ---
+    if amal in ("oy", "oe"):
+        await oylik_tugma(update, context, amal, qolgan)
+        return
 
     # --- talaba: summani o'zgartirmoqchi ---
     if amal == "t":
@@ -1273,10 +1526,405 @@ async def tuzatishni_qabul_qilish(update, context, matn: str) -> bool:
     return False
 
 
+# ----------------------------------------------------------------------------
+# Admin menyusi
+# ----------------------------------------------------------------------------
+
+def adminmi(update: Update) -> bool:
+    """Admin o'zining shaxsiy chatidami? Guruhlarda admin menyusi ko'rsatilmaydi."""
+    chat = update.effective_chat
+    user = update.effective_user
+    return bool(
+        ADMIN_USER_ID and user and user.id == ADMIN_USER_ID
+        and chat and chat.type == "private"
+    )
+
+
+def admin_rejimida(update: Update, context) -> bool:
+    """Admin, va "O'quvchi menyusi" ga o'tmagan."""
+    return adminmi(update) and context.user_data.get("rejim") != "talaba"
+
+
+async def admin_menyusi(update: Update, context, matn: str = "") -> None:
+    await update.effective_message.reply_text(
+        matn or "🛠 Admin menyusi. Kerakli bo'limni tanlang. 👇",
+        reply_markup=ADMIN_MENU,
+    )
+
+
+async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not adminmi(update):
+        return  # boshqalarga bu buyruq yo'qdek
+    context.user_data.pop("rejim", None)
+    await admin_menyusi(update, context)
+
+
+async def admin_matni(update: Update, context, matn: str) -> bool:
+    """Admin yozgan matnni qayta ishlaydi. True — matn ishlatildi."""
+    if matn == BTN_OYLIK:
+        if not DB_SALARY:
+            await admin_menyusi(
+                update, context, "⚠️ Oylik bazasi ulanmagan (NOTION_SALARY_DB bo'sh)."
+            )
+            return True
+        context.user_data["rejim"] = "oylik"
+        context.user_data["oylik_soni"] = 0
+        await update.message.reply_text(
+            "💼 Oylik cheklarini yuboring — bittalab yoki bir nechtasini birdan.\n\n"
+            "Har bir chekdan keyin summani tasdiqlaysiz.\n"
+            f"Tugatgach \"{BTN_TUGATDIM}\" ni bosing.",
+            reply_markup=OYLIK_MENU,
+        )
+        return True
+
+    if matn == BTN_TUGATDIM:
+        soni = context.user_data.pop("oylik_soni", 0)
+        context.user_data.pop("rejim", None)
+        kutayotgan = sum(
+            1 for v in oylik_kutish.values() if v["chat_id"] == update.effective_chat.id
+        )
+        qism = [f"✅ Oylik cheklari tugadi. Yuborilgan: {soni} ta."]
+        if kutayotgan:
+            qism.append(f"⏳ {kutayotgan} ta chek hali tasdiqlanmagan — tugmasini bosing.")
+        await admin_menyusi(update, context, "\n".join(qism))
+        return True
+
+    if matn == BTN_HISOBOT:
+        await bugungi_hisobot(update, context)
+        return True
+
+    if matn == BTN_TEKSHIRILMAGAN:
+        await tekshirilmaganlar(update, context)
+        return True
+
+    if matn == BTN_KARTALAR:
+        await kartalar_royxati(update, context)
+        return True
+
+    if matn == BTN_TALABA:
+        context.user_data["rejim"] = "talaba"
+        await update.message.reply_text(
+            "👤 O'quvchi menyusi. Admin menyusiga qaytish: /admin",
+            reply_markup=MENU,
+        )
+        return True
+
+    if context.user_data.get("oylik_tuzatish"):
+        await oylik_summa_tuzatish(update, context, matn)
+        return True
+
+    # xodimlar guruhidagi "summani o'zgartirish" — admin shaxsiy chatda ham bosishi mumkin
+    if await tuzatishni_qabul_qilish(update, context, matn):
+        return True
+
+    if context.user_data.get("rejim") == "oylik":
+        await update.message.reply_text(
+            f"📄 Chek yuboring yoki \"{BTN_TUGATDIM}\" ni bosing.", reply_markup=OYLIK_MENU
+        )
+        return True
+
+    await admin_menyusi(update, context)
+    return True
+
+
+# --- oylik ---
+
+def oylik_matn(info: dict) -> str:
+    satrlar = [
+        f"👤 {info['ism']}",
+        f"💰 Summa: {money(info['summa'])} so'm",
+        f"📅 Chekdagi sana: {chek_sana_matn(info['data'].get('sana'))}",
+        f"📥 Qabul qilingan sana: {vaqt_matn(info['qabul'])}",
+    ]
+    karta = info["data"].get("qabul_kartasi")
+    if karta:
+        satrlar.append(f"💳 Karta: {karta}")
+    if info["data"].get("holat") not in (None, "muvaffaqiyatli"):
+        satrlar.append("⚠️ Chek yakunlanmagan to'lovga o'xshaydi — tekshiring")
+    return "\n".join(satrlar)
+
+
+async def oylik_cheki(update: Update, context) -> None:
+    message = update.message
+    fayl = await chek_faylini_olish(context, message)
+    if not fayl:
+        return
+    file_bytes, media_type, filename = fayl
+
+    kutish = await message.reply_text("⏳ Oylik cheki o'qilmoqda...")
+    try:
+        data = await asyncio.to_thread(call_claude, file_bytes, media_type)
+    except Exception:
+        log.exception("Oylik cheki: AI xatosi")
+        await kutish.edit_text("⚠️ Chekni o'qib bo'lmadi. Qaytadan yuboring.")
+        return
+
+    log.info("Oylik transkript: %s", data.get("_transkript", "")[:400])
+    if data.get("chek_emas"):
+        await kutish.edit_text("❌ Bu to'lov chekiga o'xshamadi.")
+        return
+
+    file_hash = hashlib.sha256(file_bytes).hexdigest()[:40]
+    if any(v["hash"] == file_hash for v in oylik_kutish.values()):
+        await kutish.edit_text("♻️ Bu chek allaqachon yuborilgan — tasdiqlashni kutyapti.")
+        return
+    try:
+        dub = await asyncio.to_thread(
+            find_duplicate, file_hash, data.get("tranzaksiya_id"), DB_SALARY
+        )
+    except Exception:
+        log.exception("Oylik dublikat tekshiruvida xato")
+        dub = None
+    if dub:
+        await kutish.edit_text(
+            f"♻️ Bu chek avval yozilgan (ID: {notion_id(dub) or '—'}). Qayta yozilmadi."
+        )
+        return
+
+    kalit = file_hash[:16]
+    info = {
+        "hash": file_hash,
+        "data": data,
+        "ism": (data.get("qabul_ism") or "").strip() or "Noma'lum",
+        "summa": data.get("summa"),
+        "ai_summa": data.get("summa"),
+        "qabul": toshkent(message.date),
+        "fayl": (file_bytes, filename, media_type),
+        "chat_id": kutish.chat_id,
+        "message_id": kutish.message_id,
+    }
+    oylik_kutish[kalit] = info
+    context.user_data["oylik_soni"] = context.user_data.get("oylik_soni", 0) + 1
+
+    await kutish.edit_text(
+        "💼 Oylik cheki o'qildi\n\n" + oylik_matn(info) + "\n\nSumma to'g'ri o'qildimi?",
+        reply_markup=InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("✅ To'g'ri", callback_data=f"oy:{kalit}"),
+                    InlineKeyboardButton("✏️ O'zgartirish", callback_data=f"oe:{kalit}"),
+                ]
+            ]
+        ),
+    )
+
+
+def oylik_yozish(info: dict) -> dict:
+    """Oylik chekini Notion'ga yozadi (bloklovchi — asyncio.to_thread orqali chaqiriladi)."""
+    data = info["data"]
+    izohlar = []
+    if data.get("izoh"):
+        izohlar.append(data["izoh"])
+    if info["summa"] != info["ai_summa"]:
+        izohlar.append(
+            f"AI {money(info['ai_summa'])} deb o'qigan, admin {money(info['summa'])} ga tuzatdi"
+        )
+    if data.get("holat") not in (None, "muvaffaqiyatli"):
+        izohlar.append("chek yakunlanmagan to'lovga o'xshaydi")
+
+    props = {
+        "Ism": {"title": [{"text": {"content": info["ism"][:200]}}]},
+        "Summa": {"number": info["summa"]},
+        "Qabul qilingan sana": {
+            "date": {
+                "start": info["qabul"].strftime("%Y-%m-%dT%H:%M:%S"),
+                "time_zone": "Asia/Tashkent",
+            }
+        },
+        "Bank": rt(data.get("bank")),
+        "Qabul kartasi": rt(data.get("qabul_kartasi")),
+        "Tranzaksiya ID": rt(data.get("tranzaksiya_id")),
+        "Fayl izi": rt(info["hash"]),
+        "Izoh": rt("; ".join(izohlar)),
+    }
+    sana_prop = notion_sana(data.get("sana"))
+    if sana_prop:
+        props["Chekdagi sana"] = {"date": sana_prop}
+
+    file_bytes, filename, media_type = info["fayl"]
+    upload_id = upload_file(file_bytes, filename, media_type)
+    if upload_id:
+        props["Chek"] = {
+            "files": [
+                {"type": "file_upload", "file_upload": {"id": upload_id}, "name": filename}
+            ]
+        }
+    return ncreate(DB_SALARY, props)
+
+
+async def oylik_saqlash(context, kalit: str) -> None:
+    """Tasdiqlangan oylik chekini yozadi va chekdagi xabarni natija bilan almashtiradi."""
+    info = oylik_kutish.pop(kalit, None)
+    if not info:
+        return
+    async with write_lock:
+        try:
+            dub = await asyncio.to_thread(
+                find_duplicate, info["hash"], info["data"].get("tranzaksiya_id"), DB_SALARY
+            )
+            if dub:
+                natija = f"♻️ Bu chek avval yozilgan (ID: {notion_id(dub) or '—'})."
+            else:
+                page = await asyncio.to_thread(oylik_yozish, info)
+                natija = f"✅ Notion'ga yozildi · ID {notion_id(page) or '—'}"
+        except Exception:
+            log.exception("Oylik Notion'ga yozilmadi")
+            oylik_kutish[kalit] = info  # qayta urinish uchun qaytaramiz
+            natija = "⚠️ Notion'ga yozilmadi. Birozdan keyin tugmani qayta bosing."
+            await context.bot.send_message(info["chat_id"], natija)
+            return
+
+    try:
+        await context.bot.edit_message_text(
+            chat_id=info["chat_id"],
+            message_id=info["message_id"],
+            text="💼 Oylik cheki\n\n" + oylik_matn(info) + f"\n\n{natija}",
+        )
+    except Exception:
+        log.exception("Oylik xabari yangilanmadi")
+        await context.bot.send_message(info["chat_id"], natija)
+
+
+async def oylik_tugma(update: Update, context, amal: str, kalit: str) -> None:
+    query = update.callback_query
+    if not adminmi(update):
+        await query.answer("Sizda ruxsat yo'q", show_alert=True)
+        return
+    if kalit not in oylik_kutish:
+        await query.answer(
+            "Bu chek allaqachon yozilgan yoki bot qayta ishga tushgan — chekni qayta yuboring.",
+            show_alert=True,
+        )
+        return
+
+    if amal == "oy":
+        if oylik_kutish[kalit]["summa"] is None:
+            await query.answer("Summa o'qilmadi — \"O'zgartirish\" ni bosib yozing.", show_alert=True)
+            return
+        await query.answer("Yozilmoqda...")
+        await oylik_saqlash(context, kalit)
+        return
+
+    context.user_data["oylik_tuzatish"] = kalit
+    await query.answer()
+    await query.message.reply_text(
+        "✏️ To'g'ri summani yozing (faqat raqam).\n\nMasalan: 3000000\n\nBekor qilish: /bekor"
+    )
+
+
+async def oylik_summa_tuzatish(update: Update, context, matn: str) -> None:
+    raqam = re.sub(r"\D", "", matn)
+    if not raqam:
+        await update.message.reply_text("Faqat raqam yozing. Masalan: 3000000")
+        return
+    kalit = context.user_data.pop("oylik_tuzatish")
+    info = oylik_kutish.get(kalit)
+    if not info:
+        await update.message.reply_text("⚠️ Bu chek topilmadi — qayta yuboring.")
+        return
+    info["summa"] = int(raqam)
+    await oylik_saqlash(context, kalit)
+
+
+# --- hisobotlar ---
+
+async def bugungi_hisobot(update: Update, context) -> None:
+    bugun = datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+    filtr = {"timestamp": "created_time", "created_time": {"on_or_after": bugun.isoformat()}}
+    try:
+        tolovlar = await asyncio.to_thread(nq_hammasi, DB_PAYMENTS, filtr)
+        oyliklar = (
+            await asyncio.to_thread(nq_hammasi, DB_SALARY, filtr) if DB_SALARY else []
+        )
+    except Exception:
+        log.exception("Bugungi hisobot: Notion xatosi")
+        await update.message.reply_text("⚠️ Xatolik yuz berdi. Keyinroq urinib ko'ring.")
+        return
+
+    def jami(rows):
+        return sum(r["properties"].get("Summa", {}).get("number") or 0 for r in rows)
+
+    rad_turlari = [
+        ("kech", "kech"), ("chek_emas", "chek emas"), ("oqilmadi", "o'qilmadi"),
+        ("takroriy", "takroriy"), ("notion", "Notion xatosi"),
+    ]
+    tafsil = ", ".join(
+        f"{nom}: {bugungi('rad_' + k)}" for k, nom in rad_turlari if bugungi("rad_" + k)
+    )
+    satrlar = [
+        f"📊 Bugun, {bugun.strftime('%d.%m.%Y')}",
+        "",
+        f"✅ Qabul qilingan: {len(tolovlar)} ta · {money(jami(tolovlar))} so'm",
+        f"⚠️ Shulardan shubhali: {bugungi('shubhali')} ta",
+        f"⛔ Rad etilgan cheklar: {bugungi('rad')} ta" + (f" ({tafsil})" if tafsil else ""),
+        f"🕐 Karta olib, chek yubormaganlar: {bugungi('chek_kelmadi')} ta",
+    ]
+    if DB_SALARY:
+        satrlar.append(f"💼 Oylik to'langan: {len(oyliklar)} ta · {money(jami(oyliklar))} so'm")
+    satrlar += ["", "ℹ️ Shubhali, rad etilgan va chek yubormaganlar soni bot qayta ishga tushganda noldan boshlanadi."]
+    await update.message.reply_text("\n".join(satrlar), reply_markup=ADMIN_MENU)
+
+
+async def tekshirilmaganlar(update: Update, context) -> None:
+    try:
+        rows = await asyncio.to_thread(
+            nq_hammasi,
+            DB_PAYMENTS,
+            {"property": "Status", "status": {"equals": "Tekshirilmagan"}},
+            [{"timestamp": "created_time", "direction": "descending"}],
+        )
+    except Exception:
+        log.exception("Tekshirilmaganlar: Notion xatosi")
+        await update.message.reply_text("⚠️ Xatolik yuz berdi. Keyinroq urinib ko'ring.")
+        return
+
+    if not rows:
+        await update.message.reply_text("✅ Tekshirilmagan to'lov yo'q.", reply_markup=ADMIN_MENU)
+        return
+
+    jami = sum(r["properties"].get("Summa", {}).get("number") or 0 for r in rows)
+    satrlar = [f"🔎 Tekshirilmagan: {len(rows)} ta · {money(jami)} so'm", ""]
+    for r in rows[:30]:
+        p = r["properties"]
+        idr = notion_id(r)
+        sana = (p.get("Sana", {}).get("date") or {}).get("start")
+        satrlar.append(
+            f"{'#' + idr + ' ' if idr else ''}{title_txt(p.get('Ism', {})) or '—'} — "
+            f"{money(p.get('Summa', {}).get('number'))} — {chek_sana_matn(sana)}"
+        )
+    if len(rows) > 30:
+        satrlar += ["", f"… va yana {len(rows) - 30} ta (Notion'da ko'ring)"]
+    await update.message.reply_text("\n".join(satrlar)[:4000], reply_markup=ADMIN_MENU)
+
+
+async def kartalar_royxati(update: Update, context) -> None:
+    try:
+        cards = await asyncio.to_thread(get_cards)
+    except Exception:
+        log.exception("Kartalar: Notion xatosi")
+        await update.message.reply_text("⚠️ Xatolik yuz berdi. Keyinroq urinib ko'ring.")
+        return
+
+    def qator(k):
+        qism = [k["raqam"], k["bank"], k["egasi"]]
+        return " · ".join(x for x in qism if x)
+
+    satrlar = ["💳 Faol kartalar:"]
+    satrlar += [f"• {qator(k)}" for k in cards["faol"]] or ["— yo'q"]
+    if cards["eski"]:
+        satrlar += ["", "🗂 Eski kartalar:"] + [f"• {qator(k)}" for k in cards["eski"]]
+    satrlar += ["", "Kartani o'zgartirish — Notion'dagi Kartalar bazasida."]
+    await update.message.reply_text("\n".join(satrlar), reply_markup=ADMIN_MENU)
+
+
 async def cmd_bekor(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.pop("tuzatish", None)
     context.user_data.pop("admin_tuzatish", None)
-    await update.message.reply_text("Bekor qilindi.", reply_markup=MENU)
+    context.user_data.pop("oylik_tuzatish", None)
+    menyu = ADMIN_MENU if admin_rejimida(update, context) else MENU
+    if menyu is ADMIN_MENU:
+        context.user_data.pop("rejim", None)
+    await update.message.reply_text("Bekor qilindi.", reply_markup=menyu)
 
 
 async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1297,6 +1945,7 @@ def main() -> None:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("bekor", cmd_bekor))
+    app.add_handler(CommandHandler("admin", cmd_admin))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, on_receipt))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
